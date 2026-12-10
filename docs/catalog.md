@@ -17,6 +17,15 @@ Use this file as the planning index for the repository. Keep installable skills 
 
 - `write-developer-docs` - Write, rewrite, and review developer documentation using Google's style guidance for clarity and technical precision.
 
+### Engineering
+
+- `kickoff` - Start, adopt midway, or resume structured implementation work with a sharpened goal, verification check, and phase gates.
+
+### Workflow
+
+- `sync-update` - Check what changed on a Jira ticket and its PRs since the last check, then draft a status reply and Jira update.
+- `where-are-we` - Recap the thread, brief status across Jira, GitHub, and git, or check scope against the original goal.
+
 ## Backlog
 
 ### Engineering

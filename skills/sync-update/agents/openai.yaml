@@ -1,0 +1,4 @@
+interface:
+  display_name: "Sync Update"
+  short_description: "Check Jira and PR changes since the last check and draft a status update."
+  default_prompt: "Use $sync-update to check what changed on this ticket and its PRs, then draft a concise status reply and Jira update."
