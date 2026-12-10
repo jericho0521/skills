@@ -1,0 +1,4 @@
+interface:
+  display_name: "Where Are We"
+  short_description: "Recap the thread, give a cross-system status brief, or check scope."
+  default_prompt: "Use $where-are-we to recap where this work stands and what comes next."

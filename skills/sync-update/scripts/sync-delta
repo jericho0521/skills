@@ -1,0 +1,847 @@
+#!/usr/bin/env python3
+"""Fetch Jira and GitHub PR changes since the last check for a ticket.
+
+Read-only against Jira and GitHub. Updates ~/.local/state/sync-update/<KEY>.json
+after a successful check unless --dry-run is passed.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+STATE_DIR = Path.home() / ".local" / "state" / "sync-update"
+FLEET_BIN = Path.home() / "fleet" / "bin" / "fleet"
+PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)")
+PR_SHORT_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#(\d+)$")
+PR_NUM_RE = re.compile(r"^#?(\d+)$")
+TZ_NO_COLON_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+NON_PASS_CONCLUSIONS = {
+    "FAILURE",
+    "TIMED_OUT",
+    "CANCELLED",
+    "ACTION_REQUIRED",
+    "ERROR",
+    "STARTUP_FAILURE",
+    "STALE",
+}
+PENDING_STATES = {"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "EXPECTED", "REQUESTED"}
+PASS_STATES = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+
+
+def parse_iso(raw: Optional[str]) -> Optional[datetime]:
+    if not raw:
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    else:
+        s = TZ_NO_COLON_RE.sub(r"\1:\2", s)
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def fmt_local(dt: Optional[datetime]) -> str:
+    if not dt:
+        return "unknown"
+    return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def fmt_utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def local_tz_label() -> str:
+    now = datetime.now().astimezone()
+    offset = now.strftime("%z")
+    pretty_offset = f"{offset[:3]}:{offset[3:]}" if len(offset) == 5 else offset
+    name = now.tzname() or ""
+    if not name or name[0] in "+-":
+        return f"UTC{pretty_offset}"
+    return f"{name} (UTC{pretty_offset})"
+
+
+def trim_text(text: Optional[str], limit: int = 900) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"\r\n?", "\n", text).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    if len(cleaned) > limit:
+        cleaned = cleaned[: limit - 3].rstrip() + "..."
+    return cleaned
+
+
+def short_hash(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+
+
+def run_cmd(cmd: List[str], timeout: int = 30) -> Tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except FileNotFoundError:
+        return 127, "", f"command not found: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout}s: {' '.join(cmd[:4])}"
+
+
+def git_origin_repo() -> Optional[Tuple[str, str]]:
+    rc, out, _ = run_cmd(["git", "remote", "get-url", "origin"], timeout=5)
+    if rc != 0:
+        return None
+    url = out.strip()
+    m = re.search(r"github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?$", url)
+    if not m:
+        return None
+    return m.group(1), m.group(2)
+
+
+def parse_pr_arg(raw: str, default_repo: Optional[Tuple[str, str]]) -> Optional[Tuple[str, str, int]]:
+    m = PR_URL_RE.search(raw)
+    if m:
+        return m.group(1), m.group(2), int(m.group(3))
+    m = PR_SHORT_RE.match(raw.strip())
+    if m:
+        return m.group(1), m.group(2), int(m.group(3))
+    m = PR_NUM_RE.match(raw.strip())
+    if m and default_repo:
+        return default_repo[0], default_repo[1], int(m.group(1))
+    return None
+
+
+def pr_id_str(pr: Tuple[str, str, int]) -> str:
+    return f"{pr[0]}/{pr[1]}#{pr[2]}"
+
+
+def fetch_jira(key: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    if not FLEET_BIN.exists():
+        return None, f"fleet CLI not found at {FLEET_BIN}"
+    rc, out, err = run_cmd([str(FLEET_BIN), "jira", "issue", key], timeout=30)
+    if rc != 0:
+        msg = (err or out).strip().splitlines()
+        return None, f"fleet jira issue {key} failed: {msg[0] if msg else f'exit {rc}'}"
+    try:
+        return json.loads(out), None
+    except json.JSONDecodeError as exc:
+        return None, f"fleet jira issue {key} returned invalid JSON: {exc}"
+
+
+def discover_cwd_branch_pr(key: Optional[str]) -> Optional[Tuple[str, str, int]]:
+    rc, out, _ = run_cmd(
+        ["gh", "pr", "view", "--json", "url,headRefName,title"],
+        timeout=15,
+    )
+    if rc != 0 or not out.strip():
+        return None
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        return None
+    if key:
+        haystack = f"{data.get('headRefName', '')} {data.get('title', '')}".lower()
+        if key.lower() not in haystack:
+            return None
+    m = PR_URL_RE.search(data.get("url", ""))
+    if not m:
+        return None
+    return m.group(1), m.group(2), int(m.group(3))
+
+
+def gh_user_orgs() -> List[str]:
+    rc, out, _ = run_cmd(["gh", "api", "user/orgs", "--jq", ".[].login"], timeout=15)
+    if rc != 0:
+        return []
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def search_prs_for_key(key: str, owners: List[str]) -> Tuple[List[Tuple[str, str, int]], List[str]]:
+    found: List[Tuple[str, str, int]] = []
+    warnings: List[str] = []
+    for owner in owners:
+        rc, out, err = run_cmd(
+            [
+                "gh",
+                "search",
+                "prs",
+                f'"{key}"',
+                "--owner",
+                owner,
+                "--json",
+                "repository,number,url",
+                "--limit",
+                "25",
+            ],
+            timeout=25,
+        )
+        if rc != 0:
+            msg = (err or out).strip().splitlines()
+            warnings.append(
+                f"gh search prs for {owner} failed: {msg[0] if msg else f'exit {rc}'}"
+            )
+            continue
+        try:
+            items = json.loads(out)
+        except json.JSONDecodeError:
+            warnings.append(f"gh search prs for {owner} returned invalid JSON")
+            continue
+        for item in items:
+            m = PR_URL_RE.search(item.get("url", ""))
+            if m:
+                found.append((m.group(1), m.group(2), int(m.group(3))))
+    return found, warnings
+
+
+def normalize_ci(rollup: List[Dict[str, Any]]) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
+    ci_map: Dict[str, str] = {}
+    details: List[Dict[str, Any]] = []
+    for item in rollup or []:
+        typename = item.get("__typename", "")
+        if typename == "StatusContext":
+            name = item.get("context") or "status"
+            state = (item.get("state") or "UNKNOWN").upper()
+            url = item.get("targetUrl") or ""
+            ts = parse_iso(item.get("createdAt"))
+        else:
+            wf = item.get("workflowName")
+            raw_name = item.get("name") or "check"
+            name = f"{wf} / {raw_name}" if wf and wf != raw_name else raw_name
+            conclusion = (item.get("conclusion") or "").upper()
+            status = (item.get("status") or "UNKNOWN").upper()
+            state = conclusion if conclusion else status
+            url = item.get("detailsUrl") or ""
+            ts = parse_iso(item.get("completedAt") or item.get("startedAt"))
+        ci_map[name] = state
+        details.append({"name": name, "state": state, "url": url, "ts": ts})
+    return ci_map, details
+
+
+def fetch_pr_delta(
+    pr: Tuple[str, str, int],
+    since_dt: datetime,
+    prev_pr: Optional[Dict[str, Any]],
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], Optional[str]]:
+    owner, repo, num = pr
+    pid = pr_id_str(pr)
+    fields = (
+        "number,title,state,isDraft,url,author,createdAt,updatedAt,"
+        "mergedAt,closedAt,mergedBy,reviewDecision,reviews,comments,"
+        "statusCheckRollup,headRefOid"
+    )
+    rc, out, err = run_cmd(
+        ["gh", "pr", "view", str(num), "--repo", f"{owner}/{repo}", "--json", fields],
+        timeout=25,
+    )
+    if rc != 0:
+        msg = (err or out).strip().splitlines()
+        hint = " (check active gh account per ~/fleet/AGENTS.md)" if "404" in (err + out) or "Could not resolve" in (err + out) else ""
+        return {}, None, f"{pid}: {msg[0] if msg else f'exit {rc}'}{hint}"
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError as exc:
+        return {}, None, f"{pid}: invalid JSON from gh pr view ({exc})"
+
+    state = (data.get("state") or "").upper()
+    is_draft = bool(data.get("isDraft"))
+    review_decision = data.get("reviewDecision") or ""
+    head_sha = data.get("headRefOid") or ""
+    updated_dt = parse_iso(data.get("updatedAt"))
+    created_dt = parse_iso(data.get("createdAt"))
+    merged_dt = parse_iso(data.get("mergedAt"))
+    closed_dt = parse_iso(data.get("closedAt"))
+    ci_map, ci_details = normalize_ci(data.get("statusCheckRollup") or [])
+
+    new_snapshot = {
+        "state": state,
+        "is_draft": is_draft,
+        "review_decision": review_decision,
+        "head_sha": head_sha,
+        "ci": ci_map,
+    }
+
+    events: List[Dict[str, Any]] = []
+
+    if created_dt and created_dt > since_dt:
+        author = (data.get("author") or {}).get("login") or "unknown"
+        events.append({
+            "kind": "opened",
+            "at": fmt_utc_iso(created_dt),
+            "at_local": fmt_local(created_dt),
+            "actor": author,
+            "summary": f"Opened by @{author}",
+            "url": data.get("url", ""),
+        })
+
+    if merged_dt and merged_dt > since_dt:
+        merger = (data.get("mergedBy") or {}).get("login") or "unknown"
+        events.append({
+            "kind": "merged",
+            "at": fmt_utc_iso(merged_dt),
+            "at_local": fmt_local(merged_dt),
+            "actor": merger,
+            "summary": f"Merged by @{merger}",
+            "url": data.get("url", ""),
+        })
+    elif state == "CLOSED" and closed_dt and closed_dt > since_dt:
+        events.append({
+            "kind": "closed",
+            "at": fmt_utc_iso(closed_dt),
+            "at_local": fmt_local(closed_dt),
+            "actor": "",
+            "summary": "Closed without merge",
+            "url": data.get("url", ""),
+        })
+
+    if prev_pr:
+        prev_state = prev_pr.get("state")
+        if prev_state and prev_state != state and not any(e["kind"] in {"merged", "closed"} for e in events):
+            events.append({
+                "kind": "state_change",
+                "at": fmt_utc_iso(updated_dt) if updated_dt else "",
+                "at_local": fmt_local(updated_dt),
+                "actor": "",
+                "summary": f"State changed: {prev_state} -> {state}",
+                "url": data.get("url", ""),
+            })
+        if "is_draft" in prev_pr and prev_pr["is_draft"] != is_draft:
+            events.append({
+                "kind": "draft_change",
+                "at": fmt_utc_iso(updated_dt) if updated_dt else "",
+                "at_local": fmt_local(updated_dt),
+                "actor": "",
+                "summary": "Marked ready for review" if not is_draft else "Converted to draft",
+                "url": data.get("url", ""),
+            })
+        prev_rd = prev_pr.get("review_decision", "")
+        if prev_rd != review_decision and review_decision:
+            events.append({
+                "kind": "review_decision",
+                "at": fmt_utc_iso(updated_dt) if updated_dt else "",
+                "at_local": fmt_local(updated_dt),
+                "actor": "",
+                "summary": f"Review decision: {prev_rd or 'NONE'} -> {review_decision}",
+                "url": data.get("url", ""),
+            })
+
+    # Inline review comments (fetch only if PR is open, updated in window, or state changed)
+    inline_comments: List[Dict[str, Any]] = []
+    inline_warning: Optional[str] = None
+    should_fetch_inline = (
+        state == "OPEN"
+        or (updated_dt is not None and updated_dt > since_dt)
+        or (prev_pr is not None and prev_pr.get("state") != state)
+    )
+    if should_fetch_inline:
+        irc, iout, ierr = run_cmd(
+            ["gh", "api", f"repos/{owner}/{repo}/pulls/{num}/comments", "--paginate"],
+            timeout=25,
+        )
+        if irc == 0 and iout.strip():
+            try:
+                raw_inline = json.loads(iout)
+                if isinstance(raw_inline, list):
+                    for c in raw_inline:
+                        c_created = parse_iso(c.get("created_at"))
+                        c_updated = parse_iso(c.get("updated_at"))
+                        effective = c_updated or c_created
+                        if effective and effective > since_dt:
+                            edited = bool(c_created and c_created <= since_dt)
+                            line = c.get("line") or c.get("original_line") or ""
+                            loc = f"{c.get('path', '')}:{line}" if line else c.get("path", "")
+                            inline_comments.append({
+                                "kind": "inline_comment",
+                                "at": fmt_utc_iso(effective),
+                                "at_local": fmt_local(effective),
+                                "actor": (c.get("user") or {}).get("login") or "unknown",
+                                "location": loc,
+                                "edited": edited,
+                                "body": trim_text(c.get("body"), 600),
+                                "url": c.get("html_url") or data.get("url", ""),
+                            })
+            except json.JSONDecodeError:
+                inline_warning = f"{pid}: failed to parse inline review comments"
+        elif irc != 0:
+            imsg = (ierr or iout).strip().splitlines()
+            inline_warning = f"{pid} inline comments: {imsg[0] if imsg else f'exit {irc}'}"
+
+    inline_actors = {c["actor"] for c in inline_comments}
+
+    # Top-level reviews
+    for rev in data.get("reviews") or []:
+        sub_dt = parse_iso(rev.get("submittedAt"))
+        if not sub_dt or sub_dt <= since_dt:
+            continue
+        rstate = (rev.get("state") or "").upper()
+        actor = (rev.get("author") or {}).get("login") or "unknown"
+        body = trim_text(rev.get("body"), 700)
+        if rstate == "COMMENTED" and not body and actor in inline_actors:
+            continue
+        events.append({
+            "kind": "review",
+            "state": rstate,
+            "at": fmt_utc_iso(sub_dt),
+            "at_local": fmt_local(sub_dt),
+            "actor": actor,
+            "body": body,
+            "url": rev.get("url") or data.get("url", ""),
+        })
+
+    # PR issue comments
+    for c in data.get("comments") or []:
+        c_created = parse_iso(c.get("createdAt"))
+        c_updated = parse_iso(c.get("updatedAt"))
+        effective = c_updated or c_created
+        if not effective or effective <= since_dt:
+            continue
+        edited = bool(c_created and c_created <= since_dt)
+        actor = (c.get("author") or {}).get("login") or "unknown"
+        events.append({
+            "kind": "comment",
+            "at": fmt_utc_iso(effective),
+            "at_local": fmt_local(effective),
+            "actor": actor,
+            "edited": edited,
+            "body": trim_text(c.get("body"), 700),
+            "url": c.get("url") or data.get("url", ""),
+        })
+
+    events.extend(inline_comments)
+
+    # CI changes
+    ci_events: List[Dict[str, Any]] = []
+    if prev_pr and "ci" in prev_pr:
+        prev_ci: Dict[str, str] = prev_pr.get("ci") or {}
+        url_by_name = {d["name"]: d["url"] for d in ci_details}
+        for name, cur_st in sorted(ci_map.items()):
+            old_st = prev_ci.get(name)
+            if old_st is None:
+                if cur_st in NON_PASS_CONCLUSIONS or cur_st in PENDING_STATES:
+                    ci_events.append({
+                        "name": name,
+                        "change": f"new ({cur_st})",
+                        "url": url_by_name.get(name, ""),
+                    })
+            elif old_st != cur_st:
+                ci_events.append({
+                    "name": name,
+                    "change": f"{old_st} -> {cur_st}",
+                    "url": url_by_name.get(name, ""),
+                })
+    else:
+        recent_ci = any(d["ts"] and d["ts"] > since_dt for d in ci_details)
+        if ci_details and (state == "OPEN" or recent_ci):
+            failing = [d for d in ci_details if d["state"] in NON_PASS_CONCLUSIONS]
+            pending = [d for d in ci_details if d["state"] in PENDING_STATES]
+            passing = [d for d in ci_details if d["state"] in PASS_STATES]
+            if failing or pending:
+                for d in failing + pending:
+                    ci_events.append({
+                        "name": d["name"],
+                        "change": d["state"],
+                        "url": d["url"],
+                    })
+            elif passing and (state == "OPEN" or recent_ci):
+                ci_events.append({
+                    "name": "CI rollup",
+                    "change": f"{len(passing)} passed",
+                    "url": data.get("url", ""),
+                })
+
+    events.sort(key=lambda e: e.get("at", ""))
+
+    result = {
+        "id": pid,
+        "url": data.get("url", ""),
+        "title": data.get("title", ""),
+        "state": state,
+        "is_draft": is_draft,
+        "review_decision": review_decision,
+        "updated_at": fmt_local(updated_dt),
+        "events": events,
+        "ci_events": ci_events,
+    }
+    return result, new_snapshot, inline_warning
+
+
+def load_state(state_path: Path) -> Optional[Dict[str, Any]]:
+    if not state_path.exists():
+        return None
+    try:
+        return json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def save_state(state_path: Path, payload: Dict[str, Any]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = state_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, state_path)
+
+
+def render_markdown(report: Dict[str, Any]) -> str:
+    lines: List[str] = []
+    meta = report["meta"]
+    lines.append(f"# Sync Delta: {meta['scope']}")
+    lines.append(
+        f"- **Window:** {meta['window_label']} (times in {meta['tz']})"
+    )
+    if meta["dry_run"]:
+        lines.append("- **State:** dry-run (state file not updated)")
+    elif meta["state_saved"]:
+        lines.append(f"- **State:** updated `{meta['state_path']}`")
+    else:
+        lines.append("- **State:** not updated (source error occurred)")
+    lines.append("")
+
+    jira = report.get("jira")
+    if jira:
+        lines.append(
+            f"## Jira: [{jira['key']}]({jira['url']}) — {jira['summary']}"
+        )
+        lines.append(
+            f"- **Current:** status `{jira['status']}` | due `{jira['due'] or 'none'}` | updated `{jira['updated_local']}`"
+        )
+        for ch in jira["field_changes"]:
+            lines.append(f"- **Changed:** {ch}")
+        if jira["comments"]:
+            lines.append("")
+            for c in jira["comments"]:
+                tag = " *(edited)*" if c["edited"] else ""
+                lines.append(
+                    f"### [{c['at_local']}]({c['url']}) — {c['author']}{tag}"
+                )
+                lines.append(c["body"])
+                lines.append("")
+        else:
+            lines.append("- No new Jira comments in window.")
+            lines.append("")
+
+    prs = report.get("prs") or []
+    active_prs = [p for p in prs if p["events"] or p["ci_events"]]
+    quiet_prs = [p for p in prs if not p["events"] and not p["ci_events"]]
+
+    lines.append("## GitHub PRs")
+    if not prs:
+        lines.append("- None discovered or specified.")
+    else:
+        for p in active_prs:
+            draft = " (Draft)" if p["is_draft"] else ""
+            rd = f" | review `{p['review_decision']}`" if p["review_decision"] else ""
+            lines.append(
+                f"### [{p['id']}]({p['url']}) — {p['title']} (`{p['state']}`{draft}{rd})"
+            )
+            for ev in p["events"]:
+                kind = ev["kind"]
+                if kind in {"opened", "merged", "closed", "state_change", "draft_change", "review_decision"}:
+                    lines.append(f"- `{ev['at_local']}` {ev['summary']}")
+                elif kind == "review":
+                    body = f": {ev['body']}" if ev["body"] else ""
+                    lines.append(
+                        f"- `{ev['at_local']}` Review `{ev['state']}` by @{ev['actor']} ([link]({ev['url']})){body}"
+                    )
+                elif kind == "comment":
+                    tag = " *(edited)*" if ev.get("edited") else ""
+                    lines.append(
+                        f"- `{ev['at_local']}` Comment by @{ev['actor']}{tag} ([link]({ev['url']})): {ev['body']}"
+                    )
+                elif kind == "inline_comment":
+                    tag = " *(edited)*" if ev.get("edited") else ""
+                    lines.append(
+                        f"- `{ev['at_local']}` Inline `{ev['location']}` by @{ev['actor']}{tag} ([link]({ev['url']})): {ev['body']}"
+                    )
+            for ci in p["ci_events"]:
+                link = f" ([link]({ci['url']}))" if ci["url"] else ""
+                lines.append(f"- CI `{ci['name']}`: {ci['change']}{link}")
+            lines.append("")
+        if quiet_prs:
+            quiet_str = ", ".join(f"[{p['id']}]({p['url']}) ({p['state']})" for p in quiet_prs)
+            lines.append(f"- No new activity in window: {quiet_str}")
+            lines.append("")
+
+    if report["warnings"]:
+        lines.append("## Warnings")
+        for w in report["warnings"]:
+            lines.append(f"- {w}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Fetch Jira and GitHub PR delta since last check."
+    )
+    parser.add_argument("key", nargs="?", help="Jira issue key (e.g. AI-107)")
+    parser.add_argument(
+        "--pr",
+        action="append",
+        default=[],
+        help="GitHub PR URL, owner/repo#num, or #num (repeatable)",
+    )
+    parser.add_argument(
+        "--owner",
+        action="append",
+        default=[],
+        help="GitHub org/owner to scope PR search (repeatable)",
+    )
+    parser.add_argument("--since", help="Override watermark (ISO-8601 timestamp)")
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=7,
+        help="First-run lookback window in days (default: 7)",
+    )
+    parser.add_argument(
+        "--no-search",
+        action="store_true",
+        help="Skip org-wide gh search prs discovery",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Read-only: do not write state file",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit JSON instead of Markdown",
+    )
+    args = parser.parse_args()
+
+    key = args.key.upper() if args.key else None
+    if not key and not args.pr:
+        parser.error("Provide a Jira key (e.g. AI-107) and/or at least one --pr.")
+
+    check_started_at = datetime.now(timezone.utc)
+    default_repo = git_origin_repo()
+
+    explicit_prs: List[Tuple[str, str, int]] = []
+    warnings: List[str] = []
+    for raw_pr in args.pr:
+        parsed = parse_pr_arg(raw_pr, default_repo)
+        if parsed:
+            explicit_prs.append(parsed)
+        else:
+            warnings.append(f"Could not parse --pr value: {raw_pr}")
+
+    if key:
+        state_slug = re.sub(r"[^A-Z0-9_-]", "_", key)
+        scope_label = key
+    else:
+        joined = ",".join(sorted(pr_id_str(p) for p in explicit_prs))
+        state_slug = f"prs-{short_hash(joined)}"
+        scope_label = joined
+
+    state_path = STATE_DIR / f"{state_slug}.json"
+    prev_state = load_state(state_path)
+
+    if args.since:
+        since_dt = parse_iso(args.since)
+        if not since_dt:
+            parser.error(f"Invalid --since timestamp: {args.since}")
+        window_label = f"since {fmt_local(since_dt)} (--since override)"
+        first_run = prev_state is None
+    elif prev_state and parse_iso(prev_state.get("last_checked")):
+        since_dt = parse_iso(prev_state["last_checked"])
+        assert since_dt is not None
+        window_label = f"since last check ({fmt_local(since_dt)})"
+        first_run = False
+    else:
+        since_dt = check_started_at - timedelta(days=args.days)
+        window_label = f"last {args.days} days (first check; since {fmt_local(since_dt)})"
+        first_run = True
+
+    jira_report: Optional[Dict[str, Any]] = None
+    jira_snapshot: Optional[Dict[str, Any]] = None
+    jira_failed = False
+    discovered_prs: Set[Tuple[str, str, int]] = set(explicit_prs)
+
+    if key:
+        jira_data, jerr = fetch_jira(key)
+        if jerr or not jira_data:
+            jira_failed = True
+            warnings.append(jerr or f"Failed to read Jira issue {key}")
+        else:
+            prev_jira = (prev_state or {}).get("jira") or {}
+            field_changes: List[str] = []
+            cur_status = jira_data.get("status") or ""
+            cur_due = jira_data.get("due") or ""
+            cur_assignee_hash = short_hash(jira_data.get("assignee"))
+            cur_updated_dt = parse_iso(jira_data.get("updated"))
+
+            if prev_jira:
+                if prev_jira.get("status") and prev_jira["status"] != cur_status:
+                    field_changes.append(
+                        f"Status: {prev_jira['status']} -> {cur_status}"
+                    )
+                if prev_jira.get("due", "") != cur_due:
+                    field_changes.append(
+                        f"Due date: {prev_jira.get('due') or 'none'} -> {cur_due or 'none'}"
+                    )
+                if prev_jira.get("assignee_hash") and prev_jira["assignee_hash"] != cur_assignee_hash:
+                    field_changes.append(
+                        f"Assignee changed (now: {jira_data.get('assignee') or 'unassigned'})"
+                    )
+            elif cur_updated_dt and cur_updated_dt > since_dt:
+                field_changes.append(
+                    f"Issue updated in window ({fmt_local(cur_updated_dt)}; current status: {cur_status})"
+                )
+
+            issue_url = jira_data.get("url") or ""
+            new_comments: List[Dict[str, Any]] = []
+            last_comment_id = prev_jira.get("last_comment_id")
+            max_comment_id = last_comment_id
+
+            all_text = [jira_data.get("description") or ""]
+            for c in jira_data.get("comments") or []:
+                cid = str(c.get("id") or "")
+                body = c.get("body") or ""
+                all_text.append(body)
+                if cid and (max_comment_id is None or (cid.isdigit() and str(max_comment_id).isdigit() and int(cid) > int(max_comment_id))):
+                    max_comment_id = cid
+                c_created = parse_iso(c.get("created"))
+                c_updated = parse_iso(c.get("updated"))
+                effective = c_updated or c_created
+                if not effective or effective <= since_dt:
+                    continue
+                edited = bool(c_created and c_created <= since_dt)
+                c_url = f"{issue_url}?focusedCommentId={cid}" if issue_url and cid else issue_url
+                new_comments.append({
+                    "id": cid,
+                    "author": c.get("author") or "unknown",
+                    "at": fmt_utc_iso(effective),
+                    "at_local": fmt_local(effective),
+                    "edited": edited,
+                    "url": c_url,
+                    "body": trim_text(body, 1200),
+                })
+
+            for blob in all_text:
+                for m in PR_URL_RE.finditer(blob):
+                    discovered_prs.add((m.group(1), m.group(2), int(m.group(3))))
+
+            jira_report = {
+                "key": jira_data.get("key") or key,
+                "url": issue_url,
+                "summary": jira_data.get("summary") or "",
+                "status": cur_status,
+                "due": cur_due,
+                "updated_local": fmt_local(cur_updated_dt),
+                "field_changes": field_changes,
+                "comments": new_comments,
+            }
+            jira_snapshot = {
+                "status": cur_status,
+                "due": cur_due,
+                "assignee_hash": cur_assignee_hash,
+                "updated": jira_data.get("updated") or "",
+                "last_comment_id": max_comment_id,
+            }
+
+    cwd_pr = discover_cwd_branch_pr(key)
+    if cwd_pr:
+        discovered_prs.add(cwd_pr)
+
+    if key and not args.no_search:
+        owners: List[str] = []
+        seen_owners: Set[str] = set()
+        for o in list(args.owner) + [p[0] for p in sorted(discovered_prs)] + ([default_repo[0]] if default_repo else []):
+            if o and o not in seen_owners:
+                seen_owners.add(o)
+                owners.append(o)
+        if not owners:
+            owners = gh_user_orgs()
+        if owners:
+            searched, swarns = search_prs_for_key(key, owners)
+            discovered_prs.update(searched)
+            warnings.extend(swarns)
+
+    prev_prs: Dict[str, Any] = (prev_state or {}).get("prs") or {}
+    pr_reports: List[Dict[str, Any]] = []
+    pr_snapshots: Dict[str, Any] = dict(prev_prs)
+    pr_failures = 0
+
+    sorted_prs = sorted(discovered_prs, key=lambda p: (p[0].lower(), p[1].lower(), p[2]))
+    if sorted_prs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = {
+                pool.submit(fetch_pr_delta, pr, since_dt, prev_prs.get(pr_id_str(pr))): pr
+                for pr in sorted_prs
+            }
+            for fut in concurrent.futures.as_completed(futs):
+                pr = futs[fut]
+                pid = pr_id_str(pr)
+                res, snap, warn = fut.result()
+                if warn:
+                    warnings.append(warn)
+                if snap is None:
+                    pr_failures += 1
+                else:
+                    pr_reports.append(res)
+                    pr_snapshots[pid] = snap
+
+    pr_reports.sort(key=lambda r: r["id"].lower())
+
+    all_prs_failed = bool(sorted_prs) and pr_failures == len(sorted_prs)
+    can_save = (not args.dry_run) and (not jira_failed) and (not all_prs_failed)
+    state_saved = False
+    if can_save:
+        new_state: Dict[str, Any] = {
+            "scope": scope_label,
+            "last_checked": fmt_utc_iso(check_started_at),
+            "prs": pr_snapshots,
+        }
+        if jira_snapshot is not None:
+            new_state["jira"] = jira_snapshot
+        save_state(state_path, new_state)
+        state_saved = True
+
+    report = {
+        "meta": {
+            "scope": scope_label,
+            "first_run": first_run,
+            "since_utc": fmt_utc_iso(since_dt),
+            "checked_at_utc": fmt_utc_iso(check_started_at),
+            "window_label": window_label,
+            "tz": local_tz_label(),
+            "dry_run": args.dry_run,
+            "state_path": str(state_path),
+            "state_saved": state_saved,
+        },
+        "jira": jira_report,
+        "prs": pr_reports,
+        "warnings": warnings,
+    }
+
+    if args.as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_markdown(report))
+
+    return 1 if (jira_failed and not pr_reports) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

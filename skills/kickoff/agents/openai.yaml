@@ -1,0 +1,4 @@
+interface:
+  display_name: "Kickoff"
+  short_description: "Start, adopt, or resume structured implementation work with phase gates."
+  default_prompt: "Use $kickoff to start, adopt, or resume this work with a sharpened goal, a verification check, and phase gates."
